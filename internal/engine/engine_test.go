@@ -271,3 +271,33 @@ func TestPopulatedPacketIsNotToldItIsEmpty(t *testing.T) {
 		}
 	}
 }
+
+// A prompt whose words only partially match a symbol resolves no identifier at
+// all. That used to skip the fallback search entirely and return nothing, so
+// the prompts with the least to go on - including anything the router had just
+// flagged critical - were the only ones guaranteed to come back blank.
+func TestPromptWithNoResolvedIdentifierStillFallsBack(t *testing.T) {
+	e := newIndexedEngine(t)
+	view := e.GetContext("make the fetch path safer", "balanced")
+
+	if len(view.EvidencePacket.Files) == 0 {
+		t.Fatal("no fallback seed was produced for a prompt that resolved nothing")
+	}
+
+	// The guess must still be labelled a guess, in both places an agent looks.
+	if view.Coverage.Claim == core.CoverageNoGap {
+		t.Errorf("coverage = %s, want the miss still reported", view.Coverage.Claim)
+	}
+	var labelled bool
+	for _, file := range view.EvidencePacket.Files {
+		if strings.Contains(file.Why, "fallback") {
+			labelled = true
+		}
+	}
+	if !labelled {
+		t.Error("a fallback hit was presented without saying it was a fallback")
+	}
+	if len(view.NextActions) == 0 || view.NextActions[0].Tool != "armature_search_symbols" {
+		t.Error("a fallback packet did not lead with an instruction to search")
+	}
+}

@@ -185,18 +185,35 @@ func (b *Builder) resolveSeeds(parsed task.Task) ([]core.SeedResolution, []seedF
 // fallbackSeeds keeps a packet from being empty when nothing resolved. The
 // coverage claim still reports the miss, because a plausible file is not an
 // answer.
+//
+// Every term the prompt offered is tried, one at a time. Joining them into a
+// single needle matched nothing, since search compares against one substring,
+// and skipping the attempt entirely when no identifier was found meant the
+// prompts with the least to go on — including a task the router had just
+// flagged critical — were the only ones guaranteed to come back blank.
 func (b *Builder) fallbackSeeds(parsed task.Task) []seedFile {
-	query := strings.Join(parsed.Identifiers, " ")
-	if query == "" {
-		return nil
-	}
-	var out []seedFile
-	for _, hit := range b.graph.Search(query, fallbackSeedCount) {
-		out = append(out, seedFile{
-			path:   hit.Path,
-			active: map[string]bool{hit.Name: true},
-			why:    "fallback search hit — no identifier resolved",
-		})
+	terms := make([]string, 0, len(parsed.Identifiers)+len(parsed.FileHints)+len(parsed.Candidates))
+	terms = append(terms, parsed.Identifiers...)
+	terms = append(terms, parsed.FileHints...)
+	terms = append(terms, parsed.Candidates...)
+
+	out := make([]seedFile, 0, fallbackSeedCount)
+	seen := map[string]bool{}
+	for _, term := range terms {
+		for _, hit := range b.graph.Search(term, fallbackSeedCount) {
+			if seen[hit.Path] {
+				continue
+			}
+			seen[hit.Path] = true
+			out = append(out, seedFile{
+				path:   hit.Path,
+				active: map[string]bool{hit.Name: true},
+				why:    "fallback search hit — no identifier resolved",
+			})
+			if len(out) >= fallbackSeedCount {
+				return out
+			}
+		}
 	}
 	return out
 }
