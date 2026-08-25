@@ -17,6 +17,11 @@ type Tool struct {
 }
 
 func object(properties map[string]any, required ...string) map[string]any {
+	// Both must marshal as empty JSON objects/arrays rather than null: a
+	// client validating inputSchema rejects the whole tools/list otherwise.
+	if properties == nil {
+		properties = map[string]any{}
+	}
 	if required == nil {
 		required = []string{}
 	}
