@@ -63,14 +63,28 @@ func (g *Graph) resolveImportsLocked() {
 // all import a package rather than a file, so a package import legitimately
 // reaches every file in that directory — this is not the ambiguity the unique
 // resolve rule guards against.
+//
+// A directory is indexed under its literal name and, when the two differ, under
+// its module form as well. C# and Java projects routinely name a folder for the
+// namespace it holds — "Msp.Wallet.Interaction/ComplexTypes" — and the import
+// side is already rewritten to slashes, so without the second key a namespace
+// import can never match the directory that satisfies it.
 func (g *Graph) buildPackageIndexLocked() map[string][]string {
 	packages := map[string][]string{}
+	add := func(key, filePath string) {
+		packages[key] = append(packages[key], filePath)
+	}
+
 	for filePath := range g.files {
 		dir := path.Dir(filePath)
 		if dir == "." {
 			continue
 		}
-		packages[strings.ToLower(dir)] = append(packages[strings.ToLower(dir)], filePath)
+		literal := strings.ToLower(dir)
+		add(literal, filePath)
+		if asModule := moduleToPath(literal); asModule != literal {
+			add(asModule, filePath)
+		}
 	}
 	return packages
 }

@@ -168,3 +168,39 @@ func TestSymbolNamesakesInOneFileGetDistinctNodes(t *testing.T) {
 		t.Errorf("symbols = %d, want 2 overloads kept apart", got)
 	}
 }
+
+// C# and Java projects habitually name a folder for the namespace it holds, so
+// the import side arrives as slashes and the directory side still carries dots.
+// Without matching the two forms a namespace import resolves to nothing, and on
+// a real C# service that silently cost 99% of the import edges.
+func TestNamespaceImportMatchesDottedDirectory(t *testing.T) {
+	g := New("test")
+	ingest(g, "Msp.Wallet.Interaction/ComplexTypes/Balance.cs", declares("Balance"))
+	ingest(g, "Msp.Wallet.Domain/Service.cs", calls("Run", "Balance", "Msp.Wallet.Interaction.ComplexTypes"))
+	g.FinalizeLinks()
+
+	from := core.FileNodeID("Msp.Wallet.Domain/Service.cs")
+	to := core.FileNodeID("Msp.Wallet.Interaction/ComplexTypes/Balance.cs")
+	edge, ok := edgeBetween(t, g, from, to, core.EdgeImports)
+	if !ok {
+		t.Fatal("no import edge from the dotted namespace to the directory that holds it")
+	}
+	if edge.Confidence != core.ConfidenceProven {
+		t.Errorf("confidence = %s, want proven", edge.Confidence)
+	}
+}
+
+// The literal directory name must keep working: a language whose import path is
+// already a path must not be made worse by the module-form key.
+func TestPlainDirectoryImportStillResolves(t *testing.T) {
+	g := New("test")
+	ingest(g, "internal/store/store.go", declares("Load"))
+	ingest(g, "main.go", calls("Run", "Load", "internal/store"))
+	g.FinalizeLinks()
+
+	from := core.FileNodeID("main.go")
+	to := core.FileNodeID("internal/store/store.go")
+	if _, ok := edgeBetween(t, g, from, to, core.EdgeImports); !ok {
+		t.Fatal("a plain directory import stopped resolving")
+	}
+}
