@@ -80,6 +80,14 @@ const maxIdentifiers = 12
 // maxCandidates bounds the speculative tier, which is cheap but not free.
 const maxCandidates = 15
 
+// maxJoinedCandidates bounds the rejoined compounds separately, so a long
+// prompt cannot let them crowd out the plain words.
+const maxJoinedCandidates = 12
+
+// maxJoinWords is how many adjacent words may be glued together. Two covers
+// "exchange pack"; three covers "currency exchange pack".
+const maxJoinWords = 3
+
 // Parse extracts intent, identifiers, weak candidates and file hints.
 func Parse(prompt string) Task {
 	lower := strings.ToLower(prompt)
@@ -104,16 +112,42 @@ func extractCandidates(prompt string, identifiers []string) []string {
 		known[id] = true
 	}
 
-	out := make([]string, 0, maxCandidates)
+	out := make([]string, 0, maxCandidates+maxJoinedCandidates)
 	seen := map[string]bool{}
-	for _, word := range wordPattern.FindAllString(prompt, -1) {
-		if known[word] || seen[word] || stopWords[strings.ToLower(word)] {
+	add := func(value string, limit int) {
+		if known[value] || seen[value] || len(out) >= limit {
+			return
+		}
+		seen[value] = true
+		out = append(out, value)
+	}
+
+	words := wordPattern.FindAllString(prompt, -1)
+	for _, word := range words {
+		if stopWords[strings.ToLower(word)] {
 			continue
 		}
-		seen[word] = true
-		out = append(out, word)
-		if len(out) == maxCandidates {
-			break
+		add(word, maxCandidates)
+	}
+
+	// Prose spells a compound name with a space. "Exchange pack" is how a
+	// person refers to ExchangePack, and neither the single words nor the
+	// casing patterns will ever match it, so a perfectly ordinary request
+	// resolves to nothing. Rejoining adjacent words costs one index lookup
+	// each, and like every other candidate a miss is dropped in silence rather
+	// than reported as a gap.
+	joinedLimit := len(out) + maxJoinedCandidates
+	for i, word := range words {
+		if stopWords[strings.ToLower(word)] {
+			continue
+		}
+		joined := word
+		for _, next := range words[i+1 : min(i+maxJoinWords, len(words))] {
+			if stopWords[strings.ToLower(next)] {
+				break
+			}
+			joined += next
+			add(joined, joinedLimit)
 		}
 	}
 	return out

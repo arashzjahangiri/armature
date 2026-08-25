@@ -81,3 +81,41 @@ func TestIntentDetection(t *testing.T) {
 		}
 	}
 }
+
+// A person naming a type in prose puts a space in it. Nothing in the casing
+// patterns can match "exchange pack" against ExchangePack, so without rejoining
+// adjacent words an ordinary request resolves to nothing at all.
+func TestAdjacentWordsAreOfferedAsCompoundCandidates(t *testing.T) {
+	parsed := Parse("add validation to the currency exchange pack purchase flow")
+
+	for _, want := range []string{"exchangepack", "currencyexchange", "currencyexchangepack"} {
+		if !contains(parsed.Candidates, want) {
+			t.Errorf("candidate %q missing from %v", want, parsed.Candidates)
+		}
+	}
+}
+
+// Compounds are speculative, so they must stay in the candidate tier: promoting
+// one to an identifier would report a guess as a coverage gap when it misses.
+func TestCompoundCandidatesAreNotReportedIdentifiers(t *testing.T) {
+	parsed := Parse("add validation to the currency exchange pack purchase flow")
+
+	if contains(parsed.Identifiers, "exchangepack") {
+		t.Error("a rejoined compound was promoted to a reported identifier")
+	}
+}
+
+// A stop word marks the edge of a name: "balance from wallet" is a phrase, not
+// a symbol, and gluing across the gap would invent lookups nobody asked for.
+func TestCompoundsDoNotSpanStopWords(t *testing.T) {
+	parsed := Parse("read the balance from wallet storage")
+
+	for _, unwanted := range []string{"balancefrom", "balancewallet", "fromwallet"} {
+		if contains(parsed.Candidates, unwanted) {
+			t.Errorf("compound %q was built across a stop word", unwanted)
+		}
+	}
+	if !contains(parsed.Candidates, "walletstorage") {
+		t.Errorf("adjacent non-stop words were not joined: %v", parsed.Candidates)
+	}
+}
