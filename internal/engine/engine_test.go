@@ -1,0 +1,231 @@
+package engine
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/arashzjahangiri/armature/internal/core"
+	"github.com/arashzjahangiri/armature/internal/graph"
+)
+
+const walletSource = `package wallet
+
+import "example.com/app/internal/ledger"
+
+// Balance is a wallet balance.
+type Balance struct {
+	Amount int
+}
+
+// FetchBalance loads a balance and normalises it.
+func FetchBalance(id string) Balance {
+	raw := ledger.Load(id)
+	if raw < 0 {
+		raw = 0
+	}
+	if raw > 1000000 {
+		raw = 1000000
+	}
+	return Balance{Amount: raw}
+}
+
+// unusedHelper exists only to be folded.
+func unusedHelper(a, b int) int {
+	total := a + b
+	total = total * 2
+	total = total - 1
+	total = total / 3
+	return total
+}
+`
+
+const ledgerSource = `package ledger
+
+// Load reads a raw balance.
+func Load(id string) int {
+	if id == "" {
+		return 0
+	}
+	return len(id)
+}
+`
+
+func newWorkspace(t *testing.T) string {
+	t.Helper()
+	root := t.TempDir()
+
+	write := func(rel, content string) {
+		full := filepath.Join(root, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	write("go.mod", "module example.com/app\n\ngo 1.24\n")
+	write("internal/wallet/wallet.go", walletSource)
+	write("internal/ledger/ledger.go", ledgerSource)
+	return root
+}
+
+func newIndexedEngine(t *testing.T) *Engine {
+	t.Helper()
+	e, err := New(Options{Root: newWorkspace(t)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	report, err := e.Index()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.Files != 2 {
+		t.Fatalf("indexed %d files, want 2", report.Files)
+	}
+	return e
+}
+
+func TestGetContextShipsSeedsAndFoldsTheRest(t *testing.T) {
+	e := newIndexedEngine(t)
+	view := e.GetContext("fix FetchBalance so it stops clamping at a million", "balanced")
+
+	if view.Coverage.Claim != core.CoverageNoGap {
+		t.Errorf("coverage = %s (missed %v), want %s", view.Coverage.Claim, view.Coverage.SeedsMissed, core.CoverageNoGap)
+	}
+
+	var seed *core.PacketFile
+	for i := range view.EvidencePacket.Files {
+		if view.EvidencePacket.Files[i].IsSeed {
+			seed = &view.EvidencePacket.Files[i]
+			break
+		}
+	}
+	if seed == nil {
+		t.Fatal("the packet has no seed file")
+	}
+	if seed.Path != "internal/wallet/wallet.go" {
+		t.Errorf("seed = %s, want internal/wallet/wallet.go", seed.Path)
+	}
+
+	// The targeted function stays open; its long, untargeted neighbour folds.
+	if !strings.Contains(seed.Skeleton, "raw := ledger.Load(id)") {
+		t.Error("the targeted function body was folded")
+	}
+	if !strings.Contains(seed.Skeleton, "[armature:fold:") {
+		t.Error("no body was folded in the seed file")
+	}
+	if strings.Contains(seed.Skeleton, "total = total / 3") {
+		t.Error("the untargeted helper body survived")
+	}
+}
+
+func TestPacketFollowsTheImportIntoAConnector(t *testing.T) {
+	e := newIndexedEngine(t)
+	view := e.GetContext("fix FetchBalance so it stops clamping at a million", "balanced")
+
+	found := false
+	for _, file := range view.EvidencePacket.Files {
+		if file.Path == "internal/ledger/ledger.go" {
+			found = true
+		}
+	}
+	if !found {
+		t.Error("the imported ledger package was not pulled in as a connector")
+	}
+	if view.SeedCallCoverage != 1 {
+		t.Errorf("seed call coverage = %.2f, want 1", view.SeedCallCoverage)
+	}
+}
+
+func TestMaxSavingsShipsSeedsOnly(t *testing.T) {
+	e := newIndexedEngine(t)
+	view := e.GetContext("fix FetchBalance so it stops clamping at a million", "max_savings")
+
+	if view.Budget.FillCap != 0 || view.Budget.FillUsed != 0 {
+		t.Errorf("budget = %+v, want no fill at all", view.Budget)
+	}
+	for _, file := range view.EvidencePacket.Files {
+		if !file.IsSeed {
+			t.Errorf("max_savings shipped a connector: %s", file.Path)
+		}
+	}
+}
+
+func TestCriticalTaskUpgradesTheBudget(t *testing.T) {
+	e := newIndexedEngine(t)
+	view := e.GetContext("change how FetchBalance authorizes a payment", "max_savings")
+
+	if view.Budget.Mode != core.ModeMaxQuality {
+		t.Errorf("mode = %s, want the critical-task upgrade to max_quality", view.Budget.Mode)
+	}
+}
+
+func TestExpandFoldReturnsTheOriginalBody(t *testing.T) {
+	e := newIndexedEngine(t)
+	view := e.GetContext("fix FetchBalance so it stops clamping at a million", "balanced")
+
+	if len(view.FoldIDs) == 0 {
+		t.Fatal("nothing was folded, so there is nothing to expand")
+	}
+	fold, err := e.ExpandFold(view.FoldIDs[0], "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(fold.Body, "total") {
+		t.Errorf("expanded body does not look like the helper:\n%s", fold.Body)
+	}
+
+	if _, err := e.ExpandFold("fold_not_real_9", ""); err == nil {
+		t.Error("an unknown fold id was accepted")
+	}
+}
+
+func TestUnresolvedSeedIsReportedNotHidden(t *testing.T) {
+	e := newIndexedEngine(t)
+	view := e.GetContext("fix ThisSymbolDoesNotExist in the wallet", "balanced")
+
+	if view.Coverage.Claim == core.CoverageNoGap {
+		t.Errorf("coverage claims no gap despite a missed seed: %+v", view.Coverage)
+	}
+	found := false
+	for _, action := range view.NextActions {
+		if action.Tool == "armature_search_symbols" {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("no search next_action for the missed seed: %+v", view.NextActions)
+	}
+}
+
+func TestTraceAndImpactWalkOppositeDirections(t *testing.T) {
+	e := newIndexedEngine(t)
+
+	hops, _, err := e.Trace("FetchBalance", "out", 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !hopsContain(hops, "Load") {
+		t.Errorf("outbound trace from FetchBalance missed Load: %+v", hops)
+	}
+
+	impact, err := e.AnalyzeImpact("Load", 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(impact.AffectedFiles) == 0 {
+		t.Error("changing Load appears to affect nothing")
+	}
+}
+
+func hopsContain(hops []graph.TraceHop, name string) bool {
+	for _, hop := range hops {
+		if hop.Name == name {
+			return true
+		}
+	}
+	return false
+}
