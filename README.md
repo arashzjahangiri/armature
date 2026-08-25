@@ -1,9 +1,10 @@
 # Armature
 
 **A code context engine for AI coding agents.** Armature indexes a repository
-into an in-memory graph of files, symbols, imports and calls, then answers a
-plain-language task with an *evidence packet*: the files that matter, with every
-untargeted function body collapsed into a reversible one-line marker.
+into an in-memory graph of files, symbols, imports, calls and type references,
+then answers a plain-language task with an *evidence packet*: the files that
+matter, with every untargeted function body collapsed into a reversible one-line
+marker.
 
 An armature is the wire skeleton a sculptor builds before adding any clay. That
 is what this produces — the structure of your codebase, with the detail left out
@@ -18,7 +19,7 @@ prompt
 seed resolve            ← narrowest scope wins; ambiguity is reported, not guessed
   │
   ▼  seeds always ship, skeletonized
-fill connectors         ← ranked by imports and calls, under a real token budget
+fill connectors         ← ranked by imports, calls and type use, under a budget
   │
   ▼
 evidence packet → agent
@@ -70,6 +71,20 @@ Cline, Windsurf and Zed launch.
 
 Indexing starts immediately in the background; `initialize` returns straight
 away and the first tool call blocks until the index is ready.
+
+Claude Code can register it from the command line instead:
+
+```sh
+claude mcp add armature -- /path/to/armature mcp --root /path/to/your/repo
+```
+
+On Windows PowerShell that form fails with `unknown option '--root'`, because
+PowerShell consumes the `--` separator before the CLI sees it. Use the JSON
+form there, which is unaffected:
+
+```powershell
+claude mcp add-json armature '{"command":"C:\\path\\to\\armature.exe","args":["mcp","--root","C:\\path\\to\\your\\repo"]}'
+```
 
 ### Agent loop
 
@@ -164,9 +179,29 @@ Nothing is discarded to save tokens.
 auth, payments or secrets is upgraded to `max_quality` whatever the caller asked
 for.
 
-**Honest coverage.** `coverage.claim` is `no_recorded_gap`, `partial` or
-`no_seed_resolved`, and `next_actions` tells the agent to search when the packet
-knows it is incomplete. A fallback file is never presented as an answer.
+**Honest coverage.** `coverage.claim` is one of four values:
+
+| claim | meaning |
+| :--- | :--- |
+| `no_recorded_gap` | every identifier the prompt named resolved |
+| `partial` | some resolved, some did not; the misses are in `seeds_missed` |
+| `no_seed_resolved` | the prompt named identifiers and none of them resolved |
+| `no_identifiers` | the prompt named nothing this workspace declares |
+
+`next_actions` tells the agent to search whenever the claim is not
+`no_recorded_gap`, and a packet that ends up with no files at all always says
+so. A fallback file is never presented as an answer: it is labelled as a
+fallback in the file's `why`, and the claim still reports the miss.
+
+An empty packet reports `reduction_pct` and `seed_call_coverage` of 0 rather
+than the vacuous 100% that "nothing shipped" would otherwise produce.
+
+**Typed coupling.** A `references` edge records one type depending on another —
+a field or property type, a parameter type, a base type, a generic argument.
+In a codebase built on dependency injection that, and not a call, is most of
+the real coupling, so `analyze_impact` on a class or an interface depends on it.
+A reference only ever attaches to a class, under the same narrowest-scope rule
+as a call.
 
 **Safe workspace.** Indexing walks up to a `.git`, `go.mod`, `package.json`,
 `*.sln` or similar marker and refuses to index a home directory or a drive root.
