@@ -101,9 +101,9 @@ func (b *Builder) Build(prompt, requestedMode string) core.ContextView {
 	}
 	view.EvidencePacket.Symbols = b.rankSymbols(seedFiles, inPacket)
 	view.SeedCallCoverage = b.seedCallCoverage(seedFiles, inPacket)
-	view.ReductionPct = reduction(view.Budget.Total, view.WorkspaceTokens)
+	view.ReductionPct = reduction(view.Budget.Total, view.WorkspaceTokens, len(view.EvidencePacket.Files))
 	view.Unresolved = b.unresolvedForSeeds(seedFiles)
-	view.NextActions = b.nextActions(view, decision)
+	view.NextActions = b.nextActions(view, decision, parsed)
 	view.ElapsedMS = time.Since(started).Milliseconds()
 	return view
 }
@@ -383,7 +383,14 @@ func (b *Builder) rankSymbols(seeds []seedFile, inPacket map[string]bool) []core
 // seedCallCoverage is the fraction of the files the seeds call into that the
 // packet actually carries. It is the single most useful honesty signal: a high
 // number means the agent can reason without another round trip.
+//
+// With no seed at all there is nothing to have covered. Reporting 1 there would
+// be vacuously true and read as success on the packets least deserving of it.
 func (b *Builder) seedCallCoverage(seeds []seedFile, inPacket map[string]bool) float64 {
+	if len(seeds) == 0 {
+		return 0
+	}
+
 	targets := map[string]bool{}
 	for _, seed := range seeds {
 		for _, target := range b.graph.SeedCallTargets(seed.path) {
@@ -421,10 +428,18 @@ func (b *Builder) unresolvedForSeeds(seeds []seedFile) []core.UnresolvedRef {
 // nextActions tell the agent what to do about the gaps this packet knows it
 // has. Silence here is a claim that the packet is sufficient, so nothing is
 // emitted speculatively.
-func (b *Builder) nextActions(view core.ContextView, decision router.Decision) []core.NextAction {
+func (b *Builder) nextActions(view core.ContextView, decision router.Decision, parsed task.Task) []core.NextAction {
 	actions := []core.NextAction{}
 
 	switch view.Coverage.Claim {
+	case core.CoverageNoIdentity:
+		// The packet knows it found nothing at all. This is the case that most
+		// needs an instruction and was the only one that never produced one.
+		actions = append(actions, core.NextAction{
+			Tool:  "armature_search_symbols",
+			Query: searchQuery(parsed),
+			Why:   "nothing in the prompt named a symbol this workspace declares — search by name before treating this packet as an answer",
+		})
 	case core.CoverageNoSeed:
 		actions = append(actions, core.NextAction{
 			Tool:  "armature_search_symbols",
@@ -436,6 +451,16 @@ func (b *Builder) nextActions(view core.ContextView, decision router.Decision) [
 			Tool:  "armature_search_symbols",
 			Query: strings.Join(view.Coverage.SeedsMissed, " "),
 			Why:   fmt.Sprintf("%d identifier(s) did not resolve", len(view.Coverage.SeedsMissed)),
+		})
+	}
+
+	// Whatever the claim says, a packet with no files in it is never sufficient
+	// and must never be handed over in silence.
+	if len(view.EvidencePacket.Files) == 0 && len(actions) == 0 {
+		actions = append(actions, core.NextAction{
+			Tool:  "armature_search_symbols",
+			Query: searchQuery(parsed),
+			Why:   "the packet is empty — nothing resolved to a file that could be read",
 		})
 	}
 
@@ -457,8 +482,12 @@ func (b *Builder) nextActions(view core.ContextView, decision router.Decision) [
 	return actions
 }
 
-func reduction(packetTokens, workspaceTokens int) float64 {
-	if workspaceTokens <= 0 {
+// reduction is only meaningful about a packet that carries something. An empty
+// packet has not reduced the workspace by 100%, it has failed to answer, and
+// printing a perfect score next to that failure is how a retrieval miss gets
+// read as a result.
+func reduction(packetTokens, workspaceTokens, packetFiles int) float64 {
+	if workspaceTokens <= 0 || packetFiles == 0 {
 		return 0
 	}
 	pct := (1 - float64(packetTokens)/float64(workspaceTokens)) * 100
@@ -466,6 +495,17 @@ func reduction(packetTokens, workspaceTokens int) float64 {
 		return 0
 	}
 	return pct
+}
+
+// searchQuery is the best handle the prompt gave us to search on, preferring
+// what the caller clearly meant as code over what merely might have been.
+func searchQuery(parsed task.Task) string {
+	for _, source := range [][]string{parsed.Identifiers, parsed.FileHints, parsed.Candidates} {
+		if len(source) > 0 {
+			return strings.Join(firstN(source, 5), " ")
+		}
+	}
+	return ""
 }
 
 func containsString(haystack []string, needle string) bool {

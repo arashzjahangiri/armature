@@ -229,3 +229,45 @@ func hopsContain(hops []graph.TraceHop, name string) bool {
 	}
 	return false
 }
+
+// An empty packet used to report 100% reduction and 100% call coverage with no
+// next action at all: three signals that together read as a clean result on the
+// one outcome that is not a result. Silence here is a claim of sufficiency, so
+// the packet that found nothing is exactly the one that must speak up.
+func TestEmptyPacketReportsFailureNotPerfectScores(t *testing.T) {
+	e := newIndexedEngine(t)
+	view := e.GetContext("rotate the quarterly vendor settlement receipts", "balanced")
+
+	if len(view.EvidencePacket.Files) != 0 {
+		t.Skipf("prompt unexpectedly resolved to %d files", len(view.EvidencePacket.Files))
+	}
+
+	if view.ReductionPct != 0 {
+		t.Errorf("reduction = %.1f%%, want 0 for a packet that carries nothing", view.ReductionPct)
+	}
+	if view.SeedCallCoverage != 0 {
+		t.Errorf("seed call coverage = %.2f, want 0 when there is no seed to have covered", view.SeedCallCoverage)
+	}
+	if len(view.NextActions) == 0 {
+		t.Fatal("an empty packet was returned with no next action")
+	}
+	if view.NextActions[0].Tool != "armature_search_symbols" {
+		t.Errorf("first next action = %s, want armature_search_symbols", view.NextActions[0].Tool)
+	}
+}
+
+// A packet that did resolve must not be told it is empty: the emptiness
+// instruction is reserved for the case it describes.
+func TestPopulatedPacketIsNotToldItIsEmpty(t *testing.T) {
+	e := newIndexedEngine(t)
+	view := e.GetContext("fix FetchBalance so it stops clamping at a million", "balanced")
+
+	if len(view.EvidencePacket.Files) == 0 {
+		t.Fatal("expected a populated packet")
+	}
+	for _, action := range view.NextActions {
+		if strings.Contains(action.Why, "the packet is empty") {
+			t.Errorf("a populated packet was given the empty-packet action: %s", action.Why)
+		}
+	}
+}
