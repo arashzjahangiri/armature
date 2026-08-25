@@ -298,12 +298,19 @@ func (g *Graph) Trace(seed core.NodeID, direction Direction, depth int) []TraceH
 	return hops
 }
 
+// dependencyEdge reports whether an edge is one file or symbol depending on
+// another, which is what a trace follows. Containment is structure, not
+// dependency, so it is excluded.
+func dependencyEdge(t core.EdgeType) bool {
+	return t == core.EdgeCalls || t == core.EdgeImports || t == core.EdgeReferences
+}
+
 func (g *Graph) traversableEdgesLocked(id core.NodeID, direction Direction) []*core.Edge {
 	var out []*core.Edge
 	appendEdges := func(ids []core.EdgeID) {
 		for _, edgeID := range ids {
 			edge, ok := g.edges[edgeID]
-			if !ok || (edge.Type != core.EdgeCalls && edge.Type != core.EdgeImports) {
+			if !ok || !dependencyEdge(edge.Type) {
 				continue
 			}
 			out = append(out, edge)
@@ -398,7 +405,7 @@ func (g *Graph) RelatedFilesOf(filePath string) RelatedFiles {
 }
 
 func (g *Graph) addFileRelationLocked(into map[string]core.EdgeType, id core.NodeID, edgeType core.EdgeType) {
-	if edgeType != core.EdgeCalls && edgeType != core.EdgeImports {
+	if !dependencyEdge(edgeType) {
 		return
 	}
 	node, ok := g.nodes[id]

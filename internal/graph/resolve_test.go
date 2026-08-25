@@ -204,3 +204,72 @@ func TestPlainDirectoryImportStillResolves(t *testing.T) {
 		t.Fatal("a plain directory import stopped resolving")
 	}
 }
+
+func withTypeRefs(className string, refs ...string) *parser.Result {
+	result := &parser.Result{
+		Symbols: []parser.Symbol{{Name: className, Kind: parser.KindClass, StartLine: 1, BodyStart: 2, EndLine: 10}},
+	}
+	for _, name := range refs {
+		result.TypeRefs = append(result.TypeRefs, parser.TypeRef{Name: name, Line: 3, From: className})
+	}
+	return result
+}
+
+// In a language built on constructor injection the coupling between two classes
+// is a type in a parameter list and never a call, so a mesh that records only
+// calls reports a blast radius of zero for exactly the change most worth
+// checking.
+func TestTypeReferenceProducesAnEdge(t *testing.T) {
+	g := New("test")
+	ingest(g, "domain/IWallet.cs", withTypeRefs("IWallet"))
+	ingest(g, "domain/Service.cs", withTypeRefs("Service", "IWallet"))
+	g.FinalizeLinks()
+
+	from := core.SymbolNodeID("domain/Service.cs", "Service")
+	to := core.SymbolNodeID("domain/IWallet.cs", "IWallet")
+	if _, ok := edgeBetween(t, g, from, to, core.EdgeReferences); !ok {
+		t.Fatal("an injected type produced no references edge")
+	}
+
+	// The blast radius is the whole point: the referencing file must come back.
+	hops := g.Trace(to, DirectionIn, 2)
+	var reached bool
+	for _, hop := range hops {
+		if hop.Path == "domain/Service.cs" {
+			reached = true
+		}
+	}
+	if !reached {
+		t.Error("an inward trace from the type did not reach the class that depends on it")
+	}
+}
+
+// A reference is a claim about coupling to a type. A method of the same name is
+// a different relationship, and attaching one to the other would put a
+// fabricated dependency in the blast radius.
+func TestTypeReferenceIgnoresNonClassNamesakes(t *testing.T) {
+	g := New("test")
+	ingest(g, "domain/handle.go", declares("Handle"))
+	ingest(g, "domain/Service.cs", withTypeRefs("Service", "Handle"))
+	g.FinalizeLinks()
+
+	from := core.SymbolNodeID("domain/Service.cs", "Service")
+	to := core.SymbolNodeID("domain/handle.go", "Handle")
+	if _, ok := edgeBetween(t, g, from, to, core.EdgeReferences); ok {
+		t.Error("a references edge was attached to a function that merely shares the name")
+	}
+}
+
+// A type used in the file that declares it is not a dependency between files,
+// and counting it would put every file in its own blast radius.
+func TestTypeReferenceWithinOneFileIsNotAnEdge(t *testing.T) {
+	g := New("test")
+	result := withTypeRefs("Service", "Helper")
+	result.Symbols = append(result.Symbols, parser.Symbol{Name: "Helper", Kind: parser.KindClass, StartLine: 12, EndLine: 20})
+	ingest(g, "domain/Service.cs", result)
+	g.FinalizeLinks()
+
+	if g.Stats().EdgesByType["references"] != 0 {
+		t.Error("a type referenced in its own file produced a references edge")
+	}
+}

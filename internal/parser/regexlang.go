@@ -61,6 +61,7 @@ func (e *regexExtractor) Parse(relPath string, src []byte) (*Result, error) {
 	result.Symbols = symbols
 	result.Imports = e.extractImports(mask, src)
 	result.Calls = extractCalls(mask, src, symbols, e.keywords)
+	result.TypeRefs = extractTypeRefs(mask, src, symbols, e.keywords)
 	return result, nil
 }
 
@@ -262,6 +263,63 @@ func extractCalls(mask *codeMask, src []byte, symbols []Symbol, keywords map[str
 		out = append(out, Call{Name: name, Line: line, From: from, Qualifier: qualifier})
 	}
 	return out
+}
+
+// typeRefPattern proposes type names by the one convention every language here
+// shares: a type is written with a leading capital. The graph decides whether a
+// proposal is real, and only ever attaches one to a class it has actually
+// indexed, so a constant or an enum member costs nothing but a lookup.
+var typeRefPattern = regexp.MustCompile(`[A-Z][A-Za-z0-9_]*`)
+
+// extractTypeRefs records the uses of a named type that are not invocations.
+// An identifier followed by "(" is a call and is already recorded as one; an
+// identifier reached through a dot is a member access, which names a field far
+// more often than a type. What survives is the position a type actually
+// occupies: a declaration, a parameter, a base type, a generic argument.
+func extractTypeRefs(mask *codeMask, src []byte, symbols []Symbol, keywords map[string]bool) []TypeRef {
+	var out []TypeRef
+	seen := map[string]bool{}
+	declSites := declarationSites(symbols)
+
+	for _, m := range typeRefPattern.FindAllIndex(src, -1) {
+		start, end := m[0], m[1]
+		if !mask.isCode(start) || precededByIdentifier(src, start) {
+			continue
+		}
+		name := string(src[start:end])
+		if len(name) < 2 || keywords[name] || followedByCallParen(src, end) {
+			continue
+		}
+		line := mask.lineAt(start)
+		if declSites[declKey(name, line)] {
+			continue
+		}
+
+		from := enclosingSymbol(symbols, line)
+		key := from + "\x00" + name
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, TypeRef{Name: name, Line: line, From: from})
+	}
+	return out
+}
+
+// followedByCallParen reports whether the next non-space byte opens an argument
+// list, which is what separates an invocation from a mention.
+func followedByCallParen(src []byte, at int) bool {
+	for i := at; i < len(src); i++ {
+		switch src[i] {
+		case ' ', '\t':
+			continue
+		case '(':
+			return true
+		default:
+			return false
+		}
+	}
+	return false
 }
 
 func declKey(name string, line int) string {

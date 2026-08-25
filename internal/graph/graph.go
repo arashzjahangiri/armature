@@ -37,6 +37,13 @@ type pendingCall struct {
 	line       int
 }
 
+type pendingTypeRef struct {
+	fromFile   string
+	fromSymbol string
+	name       string
+	line       int
+}
+
 // Graph holds the whole mesh in memory. Every exported method is safe for
 // concurrent use.
 type Graph struct {
@@ -53,9 +60,10 @@ type Graph struct {
 	children map[core.NodeID][]core.NodeID
 	imported map[string]map[string]bool
 
-	pendingImports []pendingImport
-	pendingCalls   []pendingCall
-	unresolved     []core.UnresolvedRef
+	pendingImports  []pendingImport
+	pendingCalls    []pendingCall
+	pendingTypeRefs []pendingTypeRef
+	unresolved      []core.UnresolvedRef
 
 	workspaceTokens int
 }
@@ -143,6 +151,14 @@ func (g *Graph) Ingest(in FileIngest) {
 			name:       call.Name,
 			qualifier:  call.Qualifier,
 			line:       call.Line,
+		})
+	}
+	for _, ref := range in.Result.TypeRefs {
+		g.pendingTypeRefs = append(g.pendingTypeRefs, pendingTypeRef{
+			fromFile:   path,
+			fromSymbol: ref.From,
+			name:       ref.Name,
+			line:       ref.Line,
 		})
 	}
 }

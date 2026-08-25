@@ -75,12 +75,132 @@ func (g *goExtractor) Parse(relPath string, src []byte) (*Result, error) {
 		case *ast.FuncDecl:
 			result.Symbols = append(result.Symbols, goFuncSymbol(d, src, lineOf, offsetOf))
 			result.Calls = append(result.Calls, goCalls(d, symbolName(d), lineOf)...)
+			result.TypeRefs = append(result.TypeRefs, goTypeRefs(d, symbolName(d), lineOf)...)
 		case *ast.GenDecl:
-			result.Symbols = append(result.Symbols, goTypeSymbols(d, src, lineOf, offsetOf)...)
+			symbols := goTypeSymbols(d, src, lineOf, offsetOf)
+			result.Symbols = append(result.Symbols, symbols...)
+			result.TypeRefs = append(result.TypeRefs, goDeclTypeRefs(d, lineOf)...)
 		}
 	}
 	result.Calls = dedupeCalls(result.Calls)
+	result.TypeRefs = dedupeTypeRefs(result.TypeRefs)
 	return result, nil
+}
+
+// goTypeRefs collects the types a function mentions in a position that is not a
+// call: its parameters and results, the types of its local declarations, and
+// the types of any composite literal it builds.
+func goTypeRefs(d *ast.FuncDecl, from string, lineOf func(token.Pos) int) []TypeRef {
+	var out []TypeRef
+	record := func(expr ast.Expr) {
+		for _, name := range typeIdents(expr) {
+			out = append(out, TypeRef{Name: name, Line: lineOf(expr.Pos()), From: from})
+		}
+	}
+
+	if d.Recv != nil {
+		for _, field := range d.Recv.List {
+			record(field.Type)
+		}
+	}
+	ast.Inspect(d, func(n ast.Node) bool {
+		switch node := n.(type) {
+		case *ast.Field:
+			record(node.Type)
+		case *ast.ValueSpec:
+			if node.Type != nil {
+				record(node.Type)
+			}
+		case *ast.CompositeLit:
+			if node.Type != nil {
+				record(node.Type)
+			}
+		case *ast.TypeAssertExpr:
+			if node.Type != nil {
+				record(node.Type)
+			}
+		}
+		return true
+	})
+	return out
+}
+
+// goDeclTypeRefs collects the types a type or variable declaration mentions:
+// struct field types, interface method signatures, embedded types and aliases.
+func goDeclTypeRefs(d *ast.GenDecl, lineOf func(token.Pos) int) []TypeRef {
+	var out []TypeRef
+	for _, spec := range d.Specs {
+		switch s := spec.(type) {
+		case *ast.TypeSpec:
+			ast.Inspect(s.Type, func(n ast.Node) bool {
+				field, ok := n.(*ast.Field)
+				if !ok {
+					return true
+				}
+				for _, name := range typeIdents(field.Type) {
+					out = append(out, TypeRef{Name: name, Line: lineOf(field.Pos()), From: s.Name.Name})
+				}
+				return true
+			})
+		case *ast.ValueSpec:
+			if s.Type == nil {
+				continue
+			}
+			for _, name := range typeIdents(s.Type) {
+				out = append(out, TypeRef{Name: name, Line: lineOf(s.Pos())})
+			}
+		}
+	}
+	return out
+}
+
+// typeIdents flattens a type expression down to the names it is built from, so
+// map[string][]*Wallet reports Wallet.
+func typeIdents(expr ast.Expr) []string {
+	switch t := expr.(type) {
+	case *ast.Ident:
+		return []string{t.Name}
+	case *ast.StarExpr:
+		return typeIdents(t.X)
+	case *ast.ArrayType:
+		return typeIdents(t.Elt)
+	case *ast.Ellipsis:
+		return typeIdents(t.Elt)
+	case *ast.ChanType:
+		return typeIdents(t.Value)
+	case *ast.ParenExpr:
+		return typeIdents(t.X)
+	case *ast.MapType:
+		return append(typeIdents(t.Key), typeIdents(t.Value)...)
+	case *ast.IndexExpr:
+		return append(typeIdents(t.X), typeIdents(t.Index)...)
+	case *ast.SelectorExpr:
+		// Package-qualified: the selector names the type, the receiver names
+		// the package, which is already an import edge.
+		return []string{t.Sel.Name}
+	case *ast.IndexListExpr:
+		out := typeIdents(t.X)
+		for _, index := range t.Indices {
+			out = append(out, typeIdents(index)...)
+		}
+		return out
+	default:
+		return nil
+	}
+}
+
+func dedupeTypeRefs(in []TypeRef) []TypeRef {
+	seen := make(map[string]bool, len(in))
+	out := make([]TypeRef, 0, len(in))
+	for _, ref := range in {
+		key := ref.From + "\x00" + ref.Name
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, ref)
+	}
+	return out
 }
 
 func symbolName(d *ast.FuncDecl) string {

@@ -32,9 +32,11 @@ func (g *Graph) FinalizeLinks() {
 
 	g.resolveImportsLocked()
 	g.resolveCallsLocked()
+	g.resolveTypeRefsLocked()
 
 	g.pendingImports = nil
 	g.pendingCalls = nil
+	g.pendingTypeRefs = nil
 }
 
 func (g *Graph) resolveImportsLocked() {
@@ -214,24 +216,72 @@ func (g *Graph) resolveCallsLocked() {
 			continue
 		}
 
-		scope, confidence := g.narrowestScopeLocked(call, candidates)
+		scope, confidence := g.narrowestScopeLocked(call.fromFile, candidates)
 		if len(scope) > 1 && call.qualifier != "" {
 			scope = g.narrowByQualifierLocked(scope, call.qualifier)
 		}
 
 		if len(scope) != 1 {
-			g.recordUnresolvedLocked(call, len(scope))
+			g.recordUnresolvedLocked(call.name, call.fromSymbol, call.fromFile, core.EdgeCalls, len(scope))
 			continue
 		}
 		g.linkCallLocked(call, scope[0], confidence)
 	}
 }
 
+// resolveTypeRefsLocked attaches the non-call uses of a type. It runs under the
+// same narrowest-scope rule as calls, and additionally only ever considers a
+// class: a reference is a claim about coupling to a type, so matching a method
+// of the same name would be a different relationship wearing this one's name.
+func (g *Graph) resolveTypeRefsLocked() {
+	for _, ref := range g.pendingTypeRefs {
+		candidates := g.classesNamedLocked(ref.name)
+		if len(candidates) == 0 {
+			continue
+		}
+
+		scope, confidence := g.narrowestScopeLocked(ref.fromFile, candidates)
+		if len(scope) != 1 {
+			g.recordUnresolvedLocked(ref.name, ref.fromSymbol, ref.fromFile, core.EdgeReferences, len(scope))
+			continue
+		}
+		g.linkTypeRefLocked(ref, scope[0], confidence)
+	}
+}
+
+func (g *Graph) classesNamedLocked(name string) []core.NodeID {
+	var out []core.NodeID
+	for _, id := range g.byName[strings.ToLower(name)] {
+		if node, ok := g.nodes[id]; ok && node.Type == core.NodeClass {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
+func (g *Graph) linkTypeRefLocked(ref pendingTypeRef, target core.NodeID, confidence core.Confidence) {
+	targetNode, ok := g.nodes[target]
+	if !ok || targetNode.Path == ref.fromFile {
+		// A type used where it is declared is not a dependency between files.
+		return
+	}
+
+	source := core.FileNodeID(ref.fromFile)
+	if ref.fromSymbol != "" {
+		if symbolID, found := g.findSymbolLocked(ref.fromFile, ref.fromSymbol); found {
+			source = symbolID
+		}
+	}
+
+	g.linkLocked(source, target, core.EdgeReferences, confidence)
+	g.linkLocked(core.FileNodeID(ref.fromFile), core.FileNodeID(targetNode.Path), core.EdgeReferences, confidence)
+}
+
 // narrowestScopeLocked returns the candidates from the tightest scope that has
 // any, together with the confidence that scope earns.
-func (g *Graph) narrowestScopeLocked(call pendingCall, candidates []core.NodeID) ([]core.NodeID, core.Confidence) {
-	sameDir := path.Dir(call.fromFile)
-	imports := g.imported[call.fromFile]
+func (g *Graph) narrowestScopeLocked(fromFile string, candidates []core.NodeID) ([]core.NodeID, core.Confidence) {
+	sameDir := path.Dir(fromFile)
+	imports := g.imported[fromFile]
 
 	var inFile, inImports, inDir []core.NodeID
 	for _, id := range candidates {
@@ -240,7 +290,7 @@ func (g *Graph) narrowestScopeLocked(call pendingCall, candidates []core.NodeID)
 			continue
 		}
 		switch {
-		case node.Path == call.fromFile:
+		case node.Path == fromFile:
 			inFile = append(inFile, id)
 		case imports[node.Path]:
 			inImports = append(inImports, id)
@@ -312,19 +362,18 @@ func (g *Graph) findSymbolLocked(filePath, name string) (core.NodeID, bool) {
 	return "", false
 }
 
-func (g *Graph) recordUnresolvedLocked(call pendingCall, candidates int) {
+func (g *Graph) recordUnresolvedLocked(name, fromSymbol, fromFile string, kind core.EdgeType, candidates int) {
 	if len(g.unresolved) >= maxUnresolved {
 		return
 	}
-	from := call.fromSymbol
-	if from == "" {
-		from = "<file>"
+	if fromSymbol == "" {
+		fromSymbol = "<file>"
 	}
 	g.unresolved = append(g.unresolved, core.UnresolvedRef{
-		Name:     call.name,
-		From:     from,
-		FromFile: call.fromFile,
-		Kind:     core.EdgeCalls,
+		Name:     name,
+		From:     fromSymbol,
+		FromFile: fromFile,
+		Kind:     kind,
 		Reason:   fmt.Sprintf("ambiguous: %d candidates in the narrowest scope", candidates),
 	})
 }

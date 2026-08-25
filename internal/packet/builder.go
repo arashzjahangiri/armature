@@ -261,18 +261,24 @@ func (b *Builder) rankConnectors(seeds []seedFile, inPacket map[string]bool, par
 	for _, seed := range seeds {
 		related := b.graph.RelatedFilesOf(seed.path)
 		for path, edgeType := range related.Outbound {
-			if edgeType == core.EdgeImports {
+			switch edgeType {
+			case core.EdgeImports:
 				record(path, 40, "imported by a seed")
-				continue
+			case core.EdgeReferences:
+				record(path, 25, "a type a seed depends on")
+			default:
+				record(path, 30, "called by a seed")
 			}
-			record(path, 30, "called by a seed")
 		}
 		for path, edgeType := range related.Inbound {
-			if edgeType == core.EdgeImports {
+			switch edgeType {
+			case core.EdgeImports:
 				record(path, 20, "imports a seed")
-				continue
+			case core.EdgeReferences:
+				record(path, 12, "depends on a seed's type")
+			default:
+				record(path, 15, "calls a seed")
 			}
-			record(path, 15, "calls a seed")
 		}
 	}
 

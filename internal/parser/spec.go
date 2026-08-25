@@ -48,11 +48,23 @@ type Call struct {
 	Qualifier string
 }
 
+// TypeRef is one use of a named type that is not an invocation: a field or
+// property type, a parameter type, a base type, a generic argument. In a
+// language built on dependency injection most coupling between classes is this
+// and never a call, so a mesh that records only calls cannot answer what a
+// change to a type would break.
+type TypeRef struct {
+	Name string
+	Line int
+	From string
+}
+
 // Result is everything one file contributed.
 type Result struct {
-	Symbols []Symbol
-	Imports []Import
-	Calls   []Call
+	Symbols  []Symbol
+	Imports  []Import
+	Calls    []Call
+	TypeRefs []TypeRef
 }
 
 // Extractor pulls a Result out of source text. Implementations must be safe

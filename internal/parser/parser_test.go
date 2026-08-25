@@ -232,3 +232,45 @@ func TestTypeScriptExtraction(t *testing.T) {
 		t.Errorf("imports = %+v, want one ./client", result.Imports)
 	}
 }
+
+// The C# shape that matters: a field type and a constructor parameter are the
+// coupling, while the thing that looks most like a symbol - the invocation - is
+// already covered by call extraction and must not be duplicated here.
+func TestCSharpTypeRefsCoverInjectionButNotCalls(t *testing.T) {
+	src := `namespace Domain;
+
+using System.Threading.Tasks;
+
+public class ExchangePackService
+{
+    private readonly ICurrencyTransactionService _transactions;
+    private readonly ILogger<ExchangePackService> _logger;
+
+    public ExchangePackService(ICurrencyTransactionService transactions)
+    {
+        _transactions = transactions;
+    }
+
+    public async Task<Balance> BuyAsync(PurchaseRequest request)
+    {
+        return await _transactions.ExecuteTransactionAsync(request);
+    }
+}
+`
+
+	result := parse(t, "ExchangePackService.cs", src)
+
+	refs := map[string]bool{}
+	for _, ref := range result.TypeRefs {
+		refs[ref.Name] = true
+	}
+
+	for _, want := range []string{"ICurrencyTransactionService", "ILogger", "Balance", "PurchaseRequest"} {
+		if !refs[want] {
+			t.Errorf("type %s was not recorded as a reference", want)
+		}
+	}
+	if refs["ExecuteTransactionAsync"] {
+		t.Error("an invocation was recorded as a type reference as well as a call")
+	}
+}
