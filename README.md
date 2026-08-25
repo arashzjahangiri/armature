@@ -179,19 +179,36 @@ Nothing is discarded to save tokens.
 auth, payments or secrets is upgraded to `max_quality` whatever the caller asked
 for.
 
-**Honest coverage.** `coverage.claim` is one of four values:
+**Honest coverage.** `coverage.claim` is one of five values:
 
 | claim | meaning |
 | :--- | :--- |
 | `no_recorded_gap` | every identifier the prompt named resolved |
 | `partial` | some resolved, some did not; the misses are in `seeds_missed` |
+| `speculative_seeds` | the prompt named no identifier; every seed is a plain word the index happened to recognise |
 | `no_seed_resolved` | the prompt named identifiers and none of them resolved |
 | `no_identifiers` | the prompt named nothing this workspace declares |
+
+`speculative_seeds` exists because an empty `seeds_missed` list is not evidence
+of completeness. A prompt phrased entirely in prose names nothing, so it can
+miss nothing, and claiming no recorded gap there reported the packets built on
+the least evidence as the most complete. Seeds carry a `speculative` flag saying
+which of them the caller actually asked for by name.
 
 `next_actions` tells the agent to search whenever the claim is not
 `no_recorded_gap`, and a packet that ends up with no files at all always says
 so. A fallback file is never presented as an answer: it is labelled as a
 fallback in the file's `why`, and the claim still reports the miss.
+
+**Name search widens a guessed packet.** Fill walks the graph outwards from the
+seeds, so it can only reach what a seed already touches. A prose request
+resolves to whatever data model shares a word with it, whose neighbours are
+other data models, and the files that do the work are unreachable — the walk
+runs dry with most of the budget unspent. When the claim is
+`speculative_seeds`, the files matching the prompt by name are offered to fill
+as well, scored below every real edge so they compete for what is left rather
+than displacing the neighbourhood. They are labelled `matches the prompt by
+name` in the file's `why`.
 
 An empty packet reports `reduction_pct` and `seed_call_coverage` of 0 rather
 than the vacuous 100% that "nothing shipped" would otherwise produce.

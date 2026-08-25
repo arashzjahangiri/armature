@@ -41,6 +41,11 @@ type SeedResolution struct {
 	ResolvedID NodeID  `json:"resolved_id,omitempty"`
 	Path       string  `json:"path,omitempty"`
 	Confidence float64 `json:"confidence"`
+
+	// Speculative marks a seed the prompt never named as code: a plain word
+	// offered on the chance the index would recognise it. It resolved, so it is
+	// a real file, but the caller did not ask for it by name.
+	Speculative bool `json:"speculative,omitempty"`
 }
 
 // Coverage claims are deliberately coarse and deliberately pessimistic.
@@ -49,6 +54,13 @@ const (
 	CoveragePartial    = "partial"
 	CoverageNoSeed     = "no_seed_resolved"
 	CoverageNoIdentity = "no_identifiers"
+
+	// CoverageSpeculative is the claim for a packet standing entirely on
+	// guesses. Nothing in the prompt was written as code, so every seed is a
+	// word the index happened to recognise. There is no recorded gap because
+	// nothing was ever named to miss, which is precisely why the absence of a
+	// gap says nothing about whether the packet is complete.
+	CoverageSpeculative = "speculative_seeds"
 )
 
 // CoverageReport tells the agent whether the packet is allowed to be treated
@@ -62,9 +74,13 @@ type CoverageReport struct {
 // NewCoverageReport derives the claim from what actually resolved.
 func NewCoverageReport(seeds []SeedResolution) CoverageReport {
 	report := CoverageReport{SeedsHit: []string{}, SeedsMissed: []string{}}
+	guessed := 0
 	for _, s := range seeds {
 		if s.ResolvedID != "" {
 			report.SeedsHit = append(report.SeedsHit, s.Query)
+			if s.Speculative {
+				guessed++
+			}
 			continue
 		}
 		report.SeedsMissed = append(report.SeedsMissed, s.Query)
@@ -75,10 +91,16 @@ func NewCoverageReport(seeds []SeedResolution) CoverageReport {
 		report.Claim = CoverageNoIdentity
 	case len(report.SeedsHit) == 0:
 		report.Claim = CoverageNoSeed
-	case len(report.SeedsMissed) == 0:
-		report.Claim = CoverageNoGap
-	default:
+	case len(report.SeedsMissed) > 0:
 		report.Claim = CoveragePartial
+
+	// Nothing was missed only because nothing was named. Claiming no gap here
+	// reported the packets built on the least evidence as the most complete,
+	// and the claim got stronger the more speculative the packet was.
+	case guessed == len(report.SeedsHit):
+		report.Claim = CoverageSpeculative
+	default:
+		report.Claim = CoverageNoGap
 	}
 	return report
 }

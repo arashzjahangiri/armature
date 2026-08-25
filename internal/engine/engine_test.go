@@ -301,3 +301,109 @@ func TestPromptWithNoResolvedIdentifierStillFallsBack(t *testing.T) {
 		t.Error("a fallback packet did not lead with an instruction to search")
 	}
 }
+
+const shopSource = `package catalog
+
+// ShopItemModel is a purchasable item. Nothing in the workspace imports it, so
+// no walk from a wallet seed can reach it.
+type ShopItemModel struct {
+	Price int
+}
+
+// Describe renders the item for display.
+func Describe(m ShopItemModel) string {
+	if m.Price == 0 {
+		return "free"
+	}
+	return "priced"
+}
+`
+
+// newDisconnectedEngine adds a file no edge leads to, so the only way into it
+// is by name.
+func newDisconnectedEngine(t *testing.T) *Engine {
+	t.Helper()
+	root := newWorkspace(t)
+
+	full := filepath.Join(root, filepath.FromSlash("internal/catalog/model.go"))
+	if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(full, []byte(shopSource), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	e, err := New(Options{Root: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.Index(); err != nil {
+		t.Fatal(err)
+	}
+	return e
+}
+
+func packetHas(view core.ContextView, path string) bool {
+	for _, file := range view.EvidencePacket.Files {
+		if file.Path == path {
+			return true
+		}
+	}
+	return false
+}
+
+// A prompt written entirely in prose resolves a word or two by luck, misses
+// nothing because it named nothing, and used to come back claiming no recorded
+// gap - the packets built on the least evidence reporting the most confidence.
+func TestProsePromptDoesNotClaimNoGap(t *testing.T) {
+	e := newDisconnectedEngine(t)
+	view := e.GetContext("how does the balance change after buying a shop item", "balanced")
+
+	if view.Coverage.Claim != core.CoverageSpeculative {
+		t.Errorf("claim = %s, want %s: the prompt named no identifier", view.Coverage.Claim, core.CoverageSpeculative)
+	}
+	if len(view.Coverage.SeedsHit) == 0 {
+		t.Fatal("expected at least one speculative word to resolve, or this asserts nothing")
+	}
+
+	var told bool
+	for _, action := range view.NextActions {
+		if action.Tool == "armature_search_symbols" {
+			told = true
+		}
+	}
+	if !told {
+		t.Error("a packet standing on guesses must say so with a next action, not stay silent")
+	}
+}
+
+// The graph walk can only reach what a seed already touches. A file nothing
+// imports is invisible to it however much budget is left, and name search is
+// the only way in.
+func TestNameSearchReachesWhatTheWalkCannot(t *testing.T) {
+	e := newDisconnectedEngine(t)
+	view := e.GetContext("how does the balance change after buying a shop item", "balanced")
+
+	if !packetHas(view, "internal/catalog/model.go") {
+		var got []string
+		for _, file := range view.EvidencePacket.Files {
+			got = append(got, file.Path)
+		}
+		t.Errorf("the disconnected shop file was not recovered by name; packet = %v", got)
+	}
+}
+
+// The name tier is for packets with no confirmed centre. A prompt that named a
+// real symbol has one, so the tier must stay out of the way rather than widen
+// every packet.
+func TestNamedIdentifierKeepsNoGapAndSkipsNameSearch(t *testing.T) {
+	e := newDisconnectedEngine(t)
+	view := e.GetContext("fix FetchBalance so it stops clamping at a million", "balanced")
+
+	if view.Coverage.Claim != core.CoverageNoGap {
+		t.Errorf("claim = %s, want %s: FetchBalance is named and resolves", view.Coverage.Claim, core.CoverageNoGap)
+	}
+	if packetHas(view, "internal/catalog/model.go") {
+		t.Error("the unrelated shop file was pulled in for a prompt that named a symbol: the name tier must not run when the packet is grounded")
+	}
+}

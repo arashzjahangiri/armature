@@ -24,6 +24,10 @@ const (
 	maxConnectorScan  = 80
 	maxPacketSymbols  = 40
 	fallbackSeedCount = 3
+
+	// maxNameCandidates bounds the name-search tier. Fill still has to afford
+	// them, so this only caps how many are offered, not how many ship.
+	maxNameCandidates = 8
 )
 
 // Builder turns a prompt into an evidence packet.
@@ -89,7 +93,15 @@ func (b *Builder) Build(prompt, requestedMode string) core.ContextView {
 		seedTokens += file.Tokens
 	}
 
-	fillUsed := b.fill(&view, seedFiles, inPacket, decision.FillCap, parsed)
+	// A packet whose seeds are all guesses has no confirmed centre for the walk
+	// to spread from, so its neighbourhood is narrow however much budget is
+	// left. Offer the files the prompt matches by name as well.
+	var nameCandidates []string
+	if view.Coverage.Claim == core.CoverageSpeculative {
+		nameCandidates = b.nameCandidates(prompt, inPacket)
+	}
+
+	fillUsed := b.fill(&view, seedFiles, inPacket, decision.FillCap, parsed, nameCandidates)
 
 	view.Budget = core.Budget{
 		Mode:       decision.Mode,
@@ -154,10 +166,11 @@ func (b *Builder) resolveSeeds(parsed task.Task) ([]core.SeedResolution, []seedF
 		}
 
 		seeds = append(seeds, core.SeedResolution{
-			Query:      query,
-			ResolvedID: id,
-			Path:       node.Path,
-			Confidence: confidence,
+			Query:       query,
+			ResolvedID:  id,
+			Path:        node.Path,
+			Confidence:  confidence,
+			Speculative: !current.reported,
 		})
 
 		entry, exists := byPath[node.Path]
@@ -218,15 +231,34 @@ func (b *Builder) fallbackSeeds(parsed task.Task) []seedFile {
 	return out
 }
 
+// nameCandidates offers the files the prompt matches by name, in rank order.
+// The graph walk can only reach what a seed already touches; a request phrased
+// entirely in prose ("a shop item") resolves to a data model whose neighbours
+// are other data models, and the files that actually do the work are invisible
+// to it. Searching the prompt itself reaches them, because adjacent words are
+// joined into compounds and "shop item" finds ShopItemModel.
+func (b *Builder) nameCandidates(prompt string, inPacket map[string]bool) []string {
+	out := make([]string, 0, maxNameCandidates)
+	seen := map[string]bool{}
+	for _, hit := range b.graph.Search(prompt, maxNameCandidates) {
+		if inPacket[hit.Path] || seen[hit.Path] {
+			continue
+		}
+		seen[hit.Path] = true
+		out = append(out, hit.Path)
+	}
+	return out
+}
+
 // fill adds connector files in score order until the mode's allowance is
 // spent. A candidate too large for the remaining budget is skipped, not
 // truncated, and the next one is still considered.
-func (b *Builder) fill(view *core.ContextView, seeds []seedFile, inPacket map[string]bool, fillCap int, parsed task.Task) int {
+func (b *Builder) fill(view *core.ContextView, seeds []seedFile, inPacket map[string]bool, fillCap int, parsed task.Task, nameCandidates []string) int {
 	if fillCap <= 0 {
 		return 0
 	}
 
-	candidates := b.rankConnectors(seeds, inPacket, parsed)
+	candidates := b.rankConnectors(seeds, inPacket, parsed, nameCandidates)
 	used := 0
 	for _, candidate := range candidates {
 		if used >= fillCap {
@@ -257,7 +289,7 @@ func (c connector) why() string {
 // rankConnectors scores the neighbourhood of the seeds. Outbound edges — what
 // the seed reaches — matter more than inbound ones, because an agent editing
 // the seed needs its dependencies before it needs its callers.
-func (b *Builder) rankConnectors(seeds []seedFile, inPacket map[string]bool, parsed task.Task) []connector {
+func (b *Builder) rankConnectors(seeds []seedFile, inPacket map[string]bool, parsed task.Task, nameCandidates []string) []connector {
 	scores := map[string]*connector{}
 
 	record := func(path string, points float64, reason string) {
@@ -297,6 +329,14 @@ func (b *Builder) rankConnectors(seeds []seedFile, inPacket map[string]bool, par
 				record(path, 15, "calls a seed")
 			}
 		}
+	}
+
+	// A name match is weaker evidence than an edge to a seed, so these fill
+	// after the neighbourhood rather than ahead of it. They are also the only
+	// candidates a guessed-at seed set has to offer once the walk runs dry,
+	// which it does with most of the budget still unspent.
+	for _, path := range nameCandidates {
+		record(path, 18, "matches the prompt by name")
 	}
 
 	wantTests := parsed.Intent == "test"
@@ -468,6 +508,12 @@ func (b *Builder) nextActions(view core.ContextView, decision router.Decision, p
 			Tool:  "armature_search_symbols",
 			Query: strings.Join(view.Coverage.SeedsMissed, " "),
 			Why:   fmt.Sprintf("%d identifier(s) did not resolve", len(view.Coverage.SeedsMissed)),
+		})
+	case core.CoverageSpeculative:
+		actions = append(actions, core.NextAction{
+			Tool:  "armature_search_symbols",
+			Query: searchQuery(parsed),
+			Why:   "nothing in the prompt was written as code, so every seed is a word the index recognised rather than a symbol you named — confirm by name before treating this packet as the whole answer",
 		})
 	}
 
