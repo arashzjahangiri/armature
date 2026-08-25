@@ -162,7 +162,7 @@ func run(command, argument string, opts options) error {
 			fmt.Printf("%s (%s)\n", node.Name, node.Path)
 			for _, hop := range hops {
 				fmt.Printf("  %s%s --%s--> %s  (%s, %s:%d)\n",
-					strings.Repeat("  ", hop.Depth-1), hop.From, hop.Via, hop.Name, hop.Confidence, hop.Path, hop.LineRange[0])
+					strings.Repeat("  ", hop.Depth-1), hop.From, hop.Via, hop.To, hop.Confidence, hop.Path, hop.LineRange[0])
 			}
 		})
 

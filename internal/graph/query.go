@@ -206,8 +206,15 @@ type TraceHop struct {
 	Depth      int         `json:"depth"`
 	Via        string      `json:"via"`
 	Confidence string      `json:"confidence"`
-	From       string      `json:"from"`
-	LineRange  [2]int      `json:"line_range"`
+
+	// From and To name the ends of the edge the way the edge itself is
+	// oriented, not the order the walk happened to reach them in. An inward
+	// trace discovers the caller, so reporting the walk order would state the
+	// dependency backwards.
+	From string `json:"from"`
+	To   string `json:"to"`
+
+	LineRange [2]int `json:"line_range"`
 }
 
 // Direction selects which way a trace walks the mesh.
@@ -276,7 +283,8 @@ func (g *Graph) Trace(seed core.NodeID, direction Direction, depth int) []TraceH
 					Depth:      level,
 					Via:        string(edge.Type),
 					Confidence: string(edge.Confidence),
-					From:       g.displayNameLocked(current),
+					From:       g.displayNameLocked(edge.Source),
+					To:         g.displayNameLocked(edge.Target),
 					LineRange:  [2]int{node.StartLine, node.EndLine},
 				})
 				next = append(next, other)
