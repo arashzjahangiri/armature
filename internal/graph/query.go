@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/arashzjahangiri/armature/internal/core"
+	"github.com/arashzjahangiri/armature/internal/task"
 )
 
 // Hit is one ranked search result.
@@ -21,12 +22,15 @@ type Hit struct {
 
 // Search ranks nodes against a free-text query. Exact names beat prefixes,
 // prefixes beat substrings, and production code beats tests at equal strength.
+// A query of several words is also tried as one joined compound and as a set
+// of terms that must all match, because prose spells a compound name with a
+// space and no identifier ever contains one.
 func (g *Graph) Search(query string, limit int) []Hit {
 	g.mu.RLock()
 	defer g.mu.RUnlock()
 
-	needle := strings.ToLower(strings.TrimSpace(query))
-	if needle == "" {
+	parsed := newSearchQuery(query)
+	if parsed.empty() {
 		return nil
 	}
 	if limit <= 0 {
@@ -35,7 +39,7 @@ func (g *Graph) Search(query string, limit int) []Hit {
 
 	hits := make([]Hit, 0, limit*4)
 	for _, node := range g.nodes {
-		if score := scoreNode(node, needle); score > 0 {
+		if score := parsed.scoreNode(node); score > 0 {
 			hits = append(hits, newHit(node, score))
 		}
 	}
@@ -70,34 +74,163 @@ func sortHits(hits []Hit) {
 	})
 }
 
-func scoreNode(node *core.Node, needle string) float64 {
+// scatteredMatchDiscount ranks a node whose words merely co-occur below one
+// that matched the query as written. Both are real hits; the written one is
+// better evidence.
+const scatteredMatchDiscount = 0.9
+
+// maxJoinWords is how many adjacent words may be glued into one compound. Two
+// covers "exchange pack"; three covers "currency exchange pack". It matches the
+// bound the prompt parser uses for the same reason.
+const maxJoinWords = 3
+
+// searchQuery is a free-text query in the three shapes worth matching: the
+// phrase as written, its words glued into compounds, and the words on their
+// own. A person asking for "wallet balance" means WalletBalanceMatcher, and
+// matching only the literal phrase can never find it.
+type searchQuery struct {
+	phrase    string
+	compounds []string
+	terms     []string
+}
+
+func newSearchQuery(raw string) searchQuery {
+	parsed := searchQuery{phrase: strings.ToLower(strings.TrimSpace(raw))}
+
+	// One word is already its own phrase. Leaving terms and compounds empty
+	// keeps the single-word path exactly as strict as it has always been.
+	words := strings.Fields(parsed.phrase)
+	if len(words) < 2 {
+		return parsed
+	}
+
+	for _, word := range words {
+		if task.IsStopWord(word) {
+			continue
+		}
+		parsed.terms = append(parsed.terms, word)
+	}
+	parsed.compounds = joinAdjacent(parsed.terms)
+	return parsed
+}
+
+// joinAdjacent offers the terms glued together: the whole query first, then
+// every run of adjacent words down to pairs. A request for "currency exchange
+// pack" has to reach both CurrencyExchange and ExchangePack, and neither of
+// them is the whole query.
+func joinAdjacent(terms []string) []string {
+	if len(terms) < 2 {
+		return nil
+	}
+
+	compounds := make([]string, 0, len(terms)*maxJoinWords)
+	seen := map[string]bool{}
+	add := func(value string) {
+		if seen[value] {
+			return
+		}
+		seen[value] = true
+		compounds = append(compounds, value)
+	}
+
+	add(strings.Join(terms, ""))
+	for width := min(maxJoinWords, len(terms)); width >= 2; width-- {
+		for start := 0; start+width <= len(terms); start++ {
+			add(strings.Join(terms[start:start+width], ""))
+		}
+	}
+	return compounds
+}
+
+func (q searchQuery) empty() bool {
+	return q.phrase == ""
+}
+
+func (q searchQuery) scoreNode(node *core.Node) float64 {
 	name := strings.ToLower(node.Name)
 	nodePath := strings.ToLower(node.Path)
 
-	score := 0.0
+	strength := q.strength(name, nodePath)
+	if strength == 0 {
+		return 0
+	}
+	return strength + typeBias(node)
+}
+
+// strength reports the best evidence the query has against one node: the
+// phrase as written, else a compound, else every term having landed somewhere.
+func (q searchQuery) strength(name, nodePath string) float64 {
+	if score := matchStrength(name, nodePath, q.phrase); score > 0 {
+		return score
+	}
+	if score := q.compoundStrength(name, nodePath); score > 0 {
+		return score
+	}
+	return q.termsStrength(name, nodePath)
+}
+
+// compoundStrength takes the best compound rather than the longest, because a
+// short compound that matched a name exactly says more than a long one that
+// merely turned up somewhere in a path.
+func (q searchQuery) compoundStrength(name, nodePath string) float64 {
+	best := 0.0
+	for _, compound := range q.compounds {
+		if score := matchStrength(name, nodePath, compound); score > best {
+			best = score
+		}
+	}
+	return best
+}
+
+// termsStrength requires every term to match and scores the set by its weakest
+// one. Requiring all of them is what keeps a second word narrowing the search
+// instead of widening it, and scoring by the weakest prefers a node that
+// matched both words squarely over one that matched a single word well.
+func (q searchQuery) termsStrength(name, nodePath string) float64 {
+	weakest := 0.0
+	for i, term := range q.terms {
+		score := matchStrength(name, nodePath, term)
+		if score == 0 {
+			return 0
+		}
+		if i == 0 || score < weakest {
+			weakest = score
+		}
+	}
+	return weakest * scatteredMatchDiscount
+}
+
+// matchStrength scores one needle against a node: an exact name beats a
+// prefix, a prefix beats a substring, and any name match beats a path match.
+func matchStrength(name, nodePath, needle string) float64 {
 	switch {
 	case name == needle:
-		score = 100
+		return 100
 	case strings.HasPrefix(name, needle):
-		score = 70
+		return 70
 	case strings.Contains(name, needle):
-		score = 45
+		return 45
 	case strings.Contains(nodePath, needle):
-		score = 25
+		return 25
 	default:
 		return 0
 	}
+}
 
+// typeBias prefers production code over tests, and a declaration over the file
+// that holds it.
+func typeBias(node *core.Node) float64 {
+	bias := 0.0
 	if node.IsTest {
-		score -= 8
+		bias -= 8
 	}
 	switch node.Type {
 	case core.NodeClass:
-		score += 4
+		bias += 4
 	case core.NodeFunction, core.NodeMethod:
-		score += 2
+		bias += 2
 	}
-	return score
+	return bias
 }
 
 // Resolve maps one identifier from a prompt onto a node. Confidence is 1.0

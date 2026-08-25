@@ -73,6 +73,14 @@ var stopWords = map[string]bool{
 	"in": true, "on": true, "at": true, "to": true, "of": true, "a": true, "an": true,
 }
 
+// IsStopWord reports whether a word is English filler that never names a
+// symbol. Prompt parsing is not the only place that has to tell prose from
+// names: a free-text search query is prose too, and a stop word left in it
+// would veto every candidate.
+func IsStopWord(word string) bool {
+	return stopWords[strings.ToLower(word)]
+}
+
 // maxIdentifiers caps how many seeds one prompt may open. Beyond a handful the
 // packet stops being focused and becomes a dump.
 const maxIdentifiers = 12
